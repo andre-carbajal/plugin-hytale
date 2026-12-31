@@ -8,6 +8,7 @@ assert.ok(scriptMatch, 'create.html must include an inline script');
 const script = scriptMatch[1];
 
 assert.doesNotMatch(html, /id="port"/);
+assert.match(html, /\[hidden\]\{display:none !important\}/);
 
 class Element {
   id;
@@ -108,7 +109,7 @@ async function respond(request, result, error) {
   listeners.message({ source: parent, data: { type: 'naviserver:init' }, ports: [port] });
   assert.equal(sent.find((message) => message.type === 'naviserver:ready').type, 'naviserver:ready');
 
-  // Unauthenticated first response shows OAuth2 URL & code, schedules poll, keeps draft invalid
+  // Unauthenticated first response shows ONLY authStep + OAuth2 URL & code, hides configStep, schedules poll, keeps draft invalid
   await respond(requests().at(-1), {
     authenticated: false,
     authPending: true,
@@ -117,27 +118,45 @@ async function respond(request, result, error) {
     versions: [],
   });
   assert.equal(latestDraft().valid, false);
+  assert.equal(elements.authStep.hidden, false);
+  assert.equal(elements.configStep.hidden, true);
   assert.equal(elements.authBox.hidden, false);
+  assert.equal(elements.retryRow.hidden, true);
   assert.equal(elements.authCode.textContent, 'HYT-123');
 
-  // Poll fires and returns authenticated version
+  // Poll fires and returns authenticated version -> transitions to configStep and hides authStep
   const pollTimer = timers.find((t) => t.delay === 2500);
   assert.ok(pollTimer, 'expected OAuth poll timer');
   pollTimer.fn();
   await tick();
   await respond(requests().at(-1), {
     authenticated: true,
-    versions: ['2026.05.13-99ade04'],
+    versions: ['0.8.3'],
   });
+  assert.equal(elements.authStep.hidden, true);
   assert.equal(elements.authBox.hidden, true);
+  assert.equal(elements.configStep.hidden, false);
   assert.equal(latestDraft().valid, true);
-  assert.equal(latestDraft().data.version, '2026.05.13-99ade04');
+  assert.equal(latestDraft().data.version, '0.8.3');
   assert.equal(latestDraft().data.configuration.ram, 4096);
   assert.equal(latestDraft().data.configuration.MaxPlayers, 100);
   assert.equal(latestDraft().data.configuration.patchline, 'release');
   assert.equal(Object.hasOwn(latestDraft().data.configuration, 'port'), false);
 
-  // Non-pending failure keeps authBox hidden and does NOT schedule another poll timer
+  // Switching channel while authenticated keeps configStep visible and updates versions
+  await event_patchline_change_or_refresh();
+  assert.equal(elements.configStep.hidden, false);
+  assert.equal(elements.authStep.hidden, true);
+  await respond(requests().at(-1), {
+    authenticated: true,
+    versions: ['0.9.0-pre1'],
+  });
+  assert.equal(elements.configStep.hidden, false);
+  assert.equal(latestDraft().valid, true);
+  assert.equal(latestDraft().data.version, '0.9.0-pre1');
+  assert.equal(latestDraft().data.configuration.patchline, 'pre-release');
+
+  // Non-pending failure returns to authStep with retry button, hides configStep & authBox, and does NOT schedule another poll timer
   const pollTimersBeforeFail = timers.filter((t) => t.delay === 2500).length;
   await event_patchline_change_or_refresh();
   await respond(requests().at(-1), {
@@ -146,7 +165,10 @@ async function respond(request, result, error) {
     message: '403 Forbidden: account lacks Hytale access',
     versions: [],
   });
+  assert.equal(elements.authStep.hidden, false);
+  assert.equal(elements.configStep.hidden, true);
   assert.equal(elements.authBox.hidden, true);
+  assert.equal(elements.retryRow.hidden, false);
   assert.equal(elements.status.textContent, '403 Forbidden: account lacks Hytale access');
   assert.equal(timers.filter((t) => t.delay === 2500).length, pollTimersBeforeFail);
 

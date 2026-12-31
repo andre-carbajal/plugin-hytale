@@ -8,6 +8,7 @@ assert.ok(scriptMatch, 'account.html must include an inline script');
 const script = scriptMatch[1];
 
 assert.doesNotMatch(html, /id="authDetails"[^>]*style="[^"]*display\s*:/i);
+assert.match(html, /\[hidden\]\{display:none !important\}/);
 
 class Element {
   id;
