@@ -97,16 +97,18 @@ function copyInputValue(inputEl,onDone){
   }
   fallback();
 }
-async function refresh(resetAuth=false){
+async function refresh(resetAuth=false,isPoll=false){
 clearPoll();
 const ticket=++generation,previous=el('version').value;
-current=false;versions=[];el('version').disabled=true;B.choices(el('version'),[],previous);
-if(resetAuth||!authenticated){
-  authenticated=false;
-  showAuthStep({showRetry:false});
+if(!isPoll){
+  current=false;versions=[];el('version').disabled=true;B.choices(el('version'),[],previous);
+  if(resetAuth||!authenticated){
+    authenticated=false;
+    showAuthStep({showRetry:false});
+  }
+  draft();
+  setStatus(resetAuth?'Starting Hytale login…':(authenticated?'Loading Hytale versions…':'Checking Hytale authentication…'));
 }
-draft();
-setStatus(resetAuth?'Starting Hytale login…':(authenticated?'Loading Hytale versions…':'Checking Hytale authentication…'));
 for(let attempt=0;attempt<3;attempt++){
   try{
     const data=await B.rpc('create.options',{patchline:el('patchline').value,resetAuth:!!resetAuth});
@@ -114,10 +116,12 @@ for(let attempt=0;attempt<3;attempt++){
     if(data&&data.authenticated===false){
       authenticated=false;
       if(data.authPending&&(data.verificationUrl||data.userCode)){
-        showAuthStep({url:data.verificationUrl,code:data.userCode,showRetry:false});
+        if(!isPoll||el('authBox').hidden||el('authUrl').value!==data.verificationUrl||el('authCode').textContent!==data.userCode){
+          showAuthStep({url:data.verificationUrl,code:data.userCode,showRetry:false});
+        }
         setStatus(data.message||'Waiting for Hytale browser authentication…');
         draft();
-        pollTimer=setTimeout(()=>{if(ticket===generation)void refresh(false);},2500);
+        pollTimer=setTimeout(()=>{if(ticket===generation)void refresh(false,true);},2500);
         return;
       }
       showAuthStep({showRetry:true});
