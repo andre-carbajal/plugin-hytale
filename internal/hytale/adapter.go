@@ -51,10 +51,12 @@ const (
 	keyUseAOTCache  = "useAOTCache"
 
 	osLinux   = "linux"
+	osDarwin  = "darwin"
 	osWindows = "windows"
 	archAMD64 = "amd64"
+	archARM64 = "arm64"
 
-	maxExpandedArtifactBytes int64 = 16 << 30
+	maxExpandedArtifactBytes int64 = 24 << 30
 	errProviderSizeLimit           = "provider response exceeds size limit"
 	errServerMissing               = "HytaleServer.jar or Assets.zip missing"
 )
@@ -72,15 +74,18 @@ var (
 
 // Adapter implements the Hytale dedicated server lifecycle and OAuth2 downloader integration.
 type Adapter struct {
-	Client        *http.Client
-	DownloaderURL string
-	StateDir      string
-	JavaBinary    string
-	OS, Arch      string
-	AllowTestHTTP bool
-	Lifetime      context.Context
+	Client             *http.Client
+	OAuthBaseURL       string
+	AccountDataBaseURL string
+	StateDir           string
+	JavaBinary         string
+	OS, Arch           string
+	AllowTestHTTP      bool
+	Lifetime           context.Context
 
+	tokenMu      sync.Mutex
 	authMu       sync.Mutex
+	authStyle    int
 	authSessions map[string]*authSession
 }
 
@@ -103,11 +108,12 @@ func sharedHTTPClient() *http.Client {
 
 func New() *Adapter {
 	return &Adapter{
-		Client:        sharedHTTPClient(),
-		DownloaderURL: DefaultDownloaderURL,
-		OS:            runtime.GOOS,
-		Arch:          runtime.GOARCH,
-		Lifetime:      context.Background(),
+		Client:             sharedHTTPClient(),
+		OAuthBaseURL:       DefaultOAuthBaseURL,
+		AccountDataBaseURL: DefaultAccountDataBaseURL,
+		OS:                 runtime.GOOS,
+		Arch:               runtime.GOARCH,
+		Lifetime:           context.Background(),
 	}
 }
 
@@ -150,7 +156,11 @@ func Manifest() sdk.Manifest {
 			},
 			Platforms: []sdk.Platform{
 				{OS: osLinux, Arch: archAMD64},
+				{OS: osLinux, Arch: archARM64},
+				{OS: osDarwin, Arch: archAMD64},
+				{OS: osDarwin, Arch: archARM64},
 				{OS: osWindows, Arch: archAMD64},
+				{OS: osWindows, Arch: archARM64},
 			},
 			Types: []sdk.ServerType{{
 				ID:           ID,
@@ -277,11 +287,11 @@ func accepted(c sdk.ServerContext) bool {
 }
 
 func (a *Adapter) host() error {
-	if a.Arch != archAMD64 {
-		return &sdk.RPCError{Code: sdk.RPCCodeUnsupportedHost, Message: "Hytale dedicated server requires an x86_64/amd64 host"}
+	if a.Arch != archAMD64 && a.Arch != archARM64 {
+		return &sdk.RPCError{Code: sdk.RPCCodeUnsupportedHost, Message: "Hytale dedicated server requires an amd64 or arm64 host"}
 	}
-	if a.OS != osLinux && a.OS != osWindows {
-		return &sdk.RPCError{Code: sdk.RPCCodeUnsupportedHost, Message: "Hytale dedicated server requires Linux or Windows"}
+	if a.OS != osLinux && a.OS != osDarwin && a.OS != osWindows {
+		return &sdk.RPCError{Code: sdk.RPCCodeUnsupportedHost, Message: "Hytale dedicated server requires Linux, macOS, or Windows"}
 	}
 	return nil
 }
@@ -673,7 +683,9 @@ func (a *Adapter) install(ctx context.Context, c sdk.ServerContext, update bool,
 	_ = tmpZip.Close()
 	defer os.Remove(tmpZipPath)
 
-	if err := a.downloadGameArchive(ctx, patchline, tmpZipPath); err != nil {
+	if err := a.downloadGameArchive(ctx, patchline, tmpZipPath, func(ratio float64) {
+		progress(20+35*ratio, "Downloading Hytale server package")
+	}); err != nil {
 		return "", err
 	}
 
@@ -963,48 +975,6 @@ func (a *Adapter) allowedURL(u *url.URL, allowedHosts []string) bool {
 func isLoopbackHTTP(raw string) bool {
 	u, err := url.Parse(raw)
 	return err == nil && u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1")
-}
-
-func (a *Adapter) openStream(ctx context.Context, rawURL string, maxBytes int64, allowedHosts ...string) (*http.Response, error) {
-	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.User != nil {
-		return nil, errors.New("invalid provider URL")
-	}
-	if !a.allowedURL(parsed, allowedHosts) {
-		return nil, errors.New("unexpected provider URL")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 NaviServer-Hytale/"+PluginVersion)
-	baseClient := a.Client
-	if baseClient == nil {
-		baseClient = sharedHTTPClient()
-	}
-	clientCopy := *baseClient
-	clientCopy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if !a.allowedURL(req.URL, allowedHosts) {
-			return errors.New("unexpected provider redirect")
-		}
-		if len(via) >= 10 {
-			return errors.New("too many provider redirects")
-		}
-		return nil
-	}
-	res, err := clientCopy.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if res.StatusCode != http.StatusOK {
-		_ = res.Body.Close()
-		return nil, fmt.Errorf("provider HTTP %d", res.StatusCode)
-	}
-	if res.ContentLength > maxBytes {
-		_ = res.Body.Close()
-		return nil, errors.New(errProviderSizeLimit)
-	}
-	return res, nil
 }
 
 func prepareRestore(r sdk.RestoreContext) (sdk.ProvisionResult, error) {

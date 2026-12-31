@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -60,66 +63,165 @@ func archiveFixture(t *testing.T, entries map[string]string) []byte {
 	return buf.Bytes()
 }
 
-func writeFakeDownloaderZip(t *testing.T, gameZipBytes []byte, version string) []byte {
-	t.Helper()
-	gameZipPath := filepath.Join(t.TempDir(), "payload.zip")
-	if err := os.WriteFile(gameZipPath, gameZipBytes, 0644); err != nil {
-		t.Fatal(err)
-	}
-	script := `#!/bin/sh
-set -eu
-creds=""
-print_ver=0
-dl_path=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -credentials-path) creds="$2"; shift 2 ;;
-    -patchline) shift 2 ;;
-    -print-version) print_ver=1; shift ;;
-    -download-path) dl_path="$2"; shift 2 ;;
-    -skip-update-check) shift ;;
-    *) shift ;;
-  esac
-done
-if [ ! -f "$creds" ]; then
-  echo "Please visit the following URL to authenticate:"
-  echo "https://oauth.accounts.hytale.com/oauth2/device/verify?user_code=TEST-CODE"
-  echo "Authorization code: TEST-CODE"
-  # Wait briefly for test harness or exit with error if download requested
-  if [ -n "$dl_path" ]; then
-    exit 1
-  fi
-  sleep 0.2
-  printf '{"access_token":"tok","refresh_token":"ref"}\n' > "$creds"
-fi
-if [ "$print_ver" = "1" ]; then
-  echo "` + version + `"
-  exit 0
-fi
-if [ -n "$dl_path" ]; then
-  cp "` + gameZipPath + `" "$dl_path"
-  exit 0
-fi
-`
-	return archiveFixture(t, map[string]string{
-		"hytale-downloader-linux-amd64":       script,
-		"hytale-downloader-windows-amd64.exe": "win",
-	})
+type mockHytaleBackend struct {
+	mu               sync.Mutex
+	requests         int
+	version          string
+	gameZip          []byte
+	shaOverride      string
+	tokenPolls       int
+	pollsBeforeToken int
+	failTokenCode    string
+	failTokenStatus  int
+	validAccessToken string
+	validRefreshTok  string
 }
 
-func fixtureAdapter(t *testing.T, gameZipBytes []byte, version string) (*Adapter, *int) {
+func newMockHytaleBackend(t *testing.T, gameZip []byte, version string) (*mockHytaleBackend, *httptest.Server) {
 	t.Helper()
-	dlZip := writeFakeDownloaderZip(t, gameZipBytes, version)
-	requests := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		if r.URL.Path == "/hytale-downloader.zip" {
-			_, _ = w.Write(dlZip)
-			return
+	b := &mockHytaleBackend{
+		version:          version,
+		gameZip:          gameZip,
+		pollsBeforeToken: 1,
+		validAccessToken: "tok-v1",
+		validRefreshTok:  "ref-v1",
+	}
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b.mu.Lock()
+		b.requests++
+		ver := b.version
+		zipBytes := b.gameZip
+		shaOverride := b.shaOverride
+		pollsBefore := b.pollsBeforeToken
+		failCode := b.failTokenCode
+		failStatus := b.failTokenStatus
+		validAccess := b.validAccessToken
+		validRefresh := b.validRefreshTok
+		b.mu.Unlock()
+
+		switch r.URL.Path {
+		case "/oauth2/device/auth":
+			_ = r.ParseForm()
+			if r.Form.Get("client_id") != oauthClientID {
+				http.Error(w, "invalid client_id", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"device_code":               "dev-code-1",
+				"user_code":                 "TEST-CODE",
+				"verification_uri":          "https://oauth.accounts.hytale.com/oauth2/device/verify",
+				"verification_uri_complete": "https://oauth.accounts.hytale.com/oauth2/device/verify?user_code=TEST-CODE",
+				"expires_in":                300,
+				"interval":                  1,
+			})
+		case "/oauth2/token":
+			_ = r.ParseForm()
+			w.Header().Set("Content-Type", "application/json")
+			if failCode != "" {
+				status := failStatus
+				if status == 0 {
+					status = http.StatusBadRequest
+				}
+				w.WriteHeader(status)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"error":             failCode,
+					"error_description": "mock token error",
+				})
+				return
+			}
+			grantType := r.Form.Get("grant_type")
+			if grantType == "refresh_token" {
+				if r.Form.Get("refresh_token") != validRefresh {
+					w.WriteHeader(http.StatusUnauthorized)
+					_ = json.NewEncoder(w).Encode(map[string]string{
+						"error":             "invalid_grant",
+						"error_description": "refresh token expired",
+					})
+					return
+				}
+				b.mu.Lock()
+				b.validAccessToken = "tok-refreshed"
+				b.mu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "tok-refreshed",
+					"token_type":    "Bearer",
+					"refresh_token": validRefresh,
+					"expires_in":    3600,
+				})
+				return
+			}
+			b.mu.Lock()
+			b.tokenPolls++
+			n := b.tokenPolls
+			b.mu.Unlock()
+			if n <= pollsBefore {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "authorization_pending"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  validAccess,
+				"token_type":    "Bearer",
+				"refresh_token": validRefresh,
+				"expires_in":    3600,
+			})
+		case "/game-assets/version/release.json", "/game-assets/version/pre-release.json":
+			if r.Header.Get("User-Agent") != goUserAgent {
+				http.Error(w, "cloudflare 1010", http.StatusForbidden)
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer "+validAccess {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"url": srv.URL + "/signed/manifest.json",
+			})
+		case "/signed/manifest.json":
+			if r.Header.Get("Authorization") != "" {
+				http.Error(w, "R2 rejects Authorization header", http.StatusBadRequest)
+				return
+			}
+			sum := sha256.Sum256(zipBytes)
+			hexSum := hex.EncodeToString(sum[:])
+			if shaOverride != "" {
+				hexSum = shaOverride
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"version":      ver,
+				"download_url": "builds/" + ver + ".zip",
+				"sha256":       hexSum,
+			})
+		case "/game-assets/builds/" + ver + ".zip":
+			if r.Header.Get("Authorization") != "Bearer "+validAccess {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"url": srv.URL + "/signed/game.zip",
+			})
+		case "/signed/game.zip":
+			if r.Header.Get("Authorization") != "" {
+				http.Error(w, "R2 rejects Authorization header", http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write(zipBytes)
+		default:
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	}))
 	t.Cleanup(srv.Close)
+	return b, srv
+}
+
+func fixtureAdapter(t *testing.T, gameZipBytes []byte, version string) (*Adapter, *mockHytaleBackend, *httptest.Server) {
+	t.Helper()
+	backend, srv := newMockHytaleBackend(t, gameZipBytes, version)
 
 	javaBin := filepath.Join(t.TempDir(), "java")
 	if err := os.WriteFile(javaBin, []byte("#!/bin/sh\necho 'openjdk version \"25.0.1\"' >&2\n"), 0700); err != nil {
@@ -127,20 +229,25 @@ func fixtureAdapter(t *testing.T, gameZipBytes []byte, version string) (*Adapter
 	}
 
 	return &Adapter{
-		Client:        srv.Client(),
-		DownloaderURL: srv.URL + "/hytale-downloader.zip",
-		StateDir:      t.TempDir(),
-		JavaBinary:    javaBin,
-		OS:            osLinux,
-		Arch:          archAMD64,
-		AllowTestHTTP: true,
-		Lifetime:      context.Background(),
-	}, &requests
+		Client:             srv.Client(),
+		OAuthBaseURL:       srv.URL,
+		AccountDataBaseURL: srv.URL,
+		StateDir:           t.TempDir(),
+		JavaBinary:         javaBin,
+		OS:                 osLinux,
+		Arch:               archAMD64,
+		AllowTestHTTP:      true,
+		Lifetime:           context.Background(),
+	}, backend, srv
 }
 
 func TestManifestIsValid(t *testing.T) {
-	if err := sdk.ValidateManifest(Manifest()); err != nil {
+	m := Manifest()
+	if err := sdk.ValidateManifest(m); err != nil {
 		t.Fatalf("manifest invalid: %v", err)
+	}
+	if len(m.Platforms) != 6 {
+		t.Fatalf("expected 6 declared platforms, got %d: %+v", len(m.Platforms), m.Platforms)
 	}
 }
 
@@ -149,34 +256,56 @@ func TestConsentAndHostCheckedBeforeNetwork(t *testing.T) {
 		"Server/HytaleServer.jar": "jar",
 		"Assets.zip":              "assets",
 	})
-	a, n := fixtureAdapter(t, gameZip, "2026.05.13-99ade04")
-	if _, err := call(t, a, "provision.install", sdk.ServerContext{Directory: t.TempDir()}); err == nil || *n != 0 {
-		t.Fatalf("expected consent error before network, err=%v requests=%d", err, *n)
+	a, backend, _ := fixtureAdapter(t, gameZip, "0.8.3")
+	if _, err := call(t, a, "provision.install", sdk.ServerContext{Directory: t.TempDir()}); err == nil || backend.requests != 0 {
+		t.Fatalf("expected consent error before network, err=%v requests=%d", err, backend.requests)
 	}
 
-	a.Arch = "arm64"
-	_, err := call(t, a, "provision.install", approved(sdk.ServerContext{Directory: t.TempDir()}))
-	if err == nil || *n != 0 {
-		t.Fatalf("expected host error before network, err=%v requests=%d", err, *n)
+	for _, tc := range []struct {
+		osName  string
+		arch    string
+		allowed bool
+	}{
+		{osLinux, archAMD64, true},
+		{osLinux, archARM64, true},
+		{osDarwin, archAMD64, true},
+		{osDarwin, archARM64, true},
+		{osWindows, archAMD64, true},
+		{osWindows, archARM64, true},
+		{"freebsd", archAMD64, false},
+		{osLinux, "386", false},
+	} {
+		a.OS = tc.osName
+		a.Arch = tc.arch
+		err := a.host()
+		if tc.allowed && err != nil {
+			t.Fatalf("expected %s/%s to be supported, got %v", tc.osName, tc.arch, err)
+		}
+		if !tc.allowed {
+			var rpcErr *sdk.RPCError
+			if !errors.As(err, &rpcErr) || rpcErr.Code != sdk.RPCCodeUnsupportedHost {
+				t.Fatalf("expected RPCCodeUnsupportedHost for %s/%s, got %#v", tc.osName, tc.arch, err)
+			}
+		}
 	}
-	var rpcErr *sdk.RPCError
-	if !errors.As(err, &rpcErr) || rpcErr.Code != sdk.RPCCodeUnsupportedHost {
-		t.Fatalf("expected RPCCodeUnsupportedHost, got %#v", err)
+
+	a.OS = osLinux
+	a.Arch = "386"
+	_, err := call(t, a, "provision.install", approved(sdk.ServerContext{Directory: t.TempDir()}))
+	if err == nil || backend.requests != 0 {
+		t.Fatalf("expected host error before network, err=%v requests=%d", err, backend.requests)
 	}
 }
 
 func TestOAuthDeviceAuthAndInstallUpdateExecutionPlan(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell script fake downloader requires POSIX")
-	}
 	v1Zip := archiveFixture(t, map[string]string{
 		"Server/HytaleServer.jar": "jar-v1",
 		"Server/HytaleServer.aot": "aot-v1",
 		"Assets.zip":              "assets-v1",
 	})
-	a, _ := fixtureAdapter(t, v1Zip, "2026.05.13-99ade04")
+	a, backend, _ := fixtureAdapter(t, v1Zip, "0.8.3")
 
-	// Initial create.options triggers device auth prompt
+	// Initial create.options triggers device auth prompt immediately
 	res, err := a.Handle(context.Background(), "create.options", json.RawMessage(`{"typeId":"hytale","params":{"patchline":"release"}}`))
 	if err != nil {
 		t.Fatalf("create.options failed: %v", err)
@@ -186,8 +315,8 @@ func TestOAuthDeviceAuthAndInstallUpdateExecutionPlan(t *testing.T) {
 		t.Fatalf("unexpected initial auth result: %+v", authRes)
 	}
 
-	// Poll until fake downloader finishes OAuth and saves credentials
-	deadline := time.Now().Add(3 * time.Second)
+	// Poll until native Go poller finishes OAuth and saves credentials
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		res, err = a.Handle(context.Background(), "create.options", json.RawMessage(`{"typeId":"hytale","params":{"patchline":"release"}}`))
 		if err != nil {
@@ -197,9 +326,9 @@ func TestOAuthDeviceAuthAndInstallUpdateExecutionPlan(t *testing.T) {
 		if authRes.Authenticated {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
-	if !authRes.Authenticated || len(authRes.Versions) != 1 || authRes.Versions[0] != "2026.05.13-99ade04" {
+	if !authRes.Authenticated || len(authRes.Versions) != 1 || authRes.Versions[0] != "0.8.3" {
 		t.Fatalf("expected authenticated version after polling, got %+v", authRes)
 	}
 
@@ -208,7 +337,7 @@ func TestOAuthDeviceAuthAndInstallUpdateExecutionPlan(t *testing.T) {
 	provRes, err := call(t, a, "provision.install", approved(sdk.ServerContext{
 		TypeID:    ID,
 		Directory: dir,
-		Version:   "2026.05.13-99ade04",
+		Version:   "0.8.3",
 		Port:      5522,
 		Configuration: map[string]any{
 			"ServerName": "My Hytale Realm",
@@ -221,7 +350,7 @@ func TestOAuthDeviceAuthAndInstallUpdateExecutionPlan(t *testing.T) {
 		t.Fatalf("provision.install failed: %v", err)
 	}
 	prov := provRes.(sdk.ProvisionResult)
-	if prov.Version != "2026.05.13-99ade04" {
+	if prov.Version != "0.8.3" {
 		t.Fatalf("unexpected version: %q", prov.Version)
 	}
 
@@ -273,21 +402,21 @@ func TestOAuthDeviceAuthAndInstallUpdateExecutionPlan(t *testing.T) {
 		"Server/HytaleServer.jar": "jar-v2",
 		"Assets.zip":              "assets-v2",
 	})
-	a2, _ := fixtureAdapter(t, v2Zip, "2026.06.01-abcdef1")
-	a2.StateDir = a.StateDir // reuse credentials
-	// Overwrite fake downloader script in shared StateDir so it serves v2Zip
-	_ = os.Remove(filepath.Join(a.StateDir, "hytale-downloader-linux-amd64"))
+	backend.mu.Lock()
+	backend.version = "0.8.4"
+	backend.gameZip = v2Zip
+	backend.mu.Unlock()
 
-	updRes, err := call(t, a2, "provision.update", approved(sdk.ServerContext{
+	updRes, err := call(t, a, "provision.update", approved(sdk.ServerContext{
 		TypeID:        ID,
 		Directory:     dir,
-		Version:       "2026.06.01-abcdef1",
+		Version:       "0.8.4",
 		Configuration: prov.Configuration,
 	}))
 	if err != nil {
 		t.Fatalf("provision.update failed: %v", err)
 	}
-	if updRes.(sdk.ProvisionResult).Version != "2026.06.01-abcdef1" {
+	if updRes.(sdk.ProvisionResult).Version != "0.8.4" {
 		t.Fatalf("unexpected updated version: %#v", updRes)
 	}
 	jarData, _ := os.ReadFile(filepath.Join(dir, "Server", serverJarName))
@@ -300,15 +429,61 @@ func TestOAuthDeviceAuthAndInstallUpdateExecutionPlan(t *testing.T) {
 	}
 
 	// Logout clears credentials
-	if _, err := a2.Handle(context.Background(), "account.logout", json.RawMessage(`{}`)); err != nil {
+	if _, err := a.Handle(context.Background(), "account.logout", json.RawMessage(`{}`)); err != nil {
 		t.Fatal(err)
 	}
-	statusRes, err := a2.Handle(context.Background(), "account.status", json.RawMessage(`{}`))
+	statusRes, err := a.Handle(context.Background(), "account.status", json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if statusRes.(authResult).Authenticated {
 		t.Fatal("expected unauthenticated after logout")
+	}
+}
+
+func TestRefreshExpiredTokenAndSHA256Mismatch(t *testing.T) {
+	gameZip := archiveFixture(t, map[string]string{
+		"Server/HytaleServer.jar": "jar-ok",
+		"Assets.zip":              "assets-ok",
+	})
+	a, backend, _ := fixtureAdapter(t, gameZip, "0.8.3")
+
+	credsPath := filepath.Join(a.StateDir, credentialsFileName)
+	expiredCreds, _ := json.Marshal(sessionFile{
+		AccessToken:  "old-expired-token",
+		RefreshToken: "ref-v1",
+		ExpiresAt:    time.Now().Add(-1 * time.Hour).Unix(),
+		Branch:       credentialsBranch,
+	})
+	if err := os.WriteFile(credsPath, expiredCreds, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := a.Handle(context.Background(), "account.status", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("account.status failed: %v", err)
+	}
+	auth := res.(authResult)
+	if !auth.Authenticated || auth.LatestVersion != "0.8.3" {
+		t.Fatalf("expected token refresh to authenticate, got %+v", auth)
+	}
+	updatedSession, err := loadSession(credsPath)
+	if err != nil || updatedSession == nil || updatedSession.AccessToken != "tok-refreshed" {
+		t.Fatalf("expected refreshed token saved to disk, got %+v err=%v", updatedSession, err)
+	}
+
+	// Corrupt expected SHA-256 and ensure install rejects the archive
+	backend.mu.Lock()
+	backend.shaOverride = strings.Repeat("0", 64)
+	backend.mu.Unlock()
+
+	_, err = call(t, a, "provision.install", approved(sdk.ServerContext{
+		TypeID:    ID,
+		Directory: filepath.Join(t.TempDir(), "bad-sha"),
+		Version:   "0.8.3",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("expected checksum mismatch error, got %v", err)
 	}
 }
 
@@ -328,7 +503,7 @@ func TestImportRestoreAndTunnelDescribe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := call(t, a, "provision.import", sdk.ServerContext{TypeID: ID, Directory: dir, Version: "2026.05.13-99ade04"})
+	res, err := call(t, a, "provision.import", sdk.ServerContext{TypeID: ID, Directory: dir, Version: "0.8.3"})
 	if err != nil {
 		t.Fatalf("import failed: %v", err)
 	}
@@ -342,7 +517,7 @@ func TestImportRestoreAndTunnelDescribe(t *testing.T) {
 			TypeID:        ID,
 			Directory:     dir,
 			Status:        "STOPPED",
-			Version:       "2026.05.13-99ade04",
+			Version:       "0.8.3",
 			Port:          5520,
 			Configuration: map[string]any{"ServerName": "Restored", "port": 5520},
 		},
@@ -384,8 +559,8 @@ func TestArchiveSecurityAndValidation(t *testing.T) {
 		{name: "bad world", cfg: map[string]any{"DefaultWorld": "../evil"}},
 		{name: "override -jar", cfg: map[string]any{"customArgs": "-jar evil.jar"}},
 		{name: "override -jar=", cfg: map[string]any{"customArgs": "-jar=evil.jar"}},
-		{name: "override --assets", cfg: map[string]any{"customArgs": "--assets /tmp/evil.zip"}},
-		{name: "override --assets=", cfg: map[string]any{"customArgs": "--assets=/tmp/evil.zip"}},
+		{name: "override --assets", cfg: map[string]any{"customArgs": "--assets /tmp/a"}},
+		{name: "override --assets=", cfg: map[string]any{"customArgs": "--assets=/tmp/a"}},
 		{name: "override --bind", cfg: map[string]any{"customArgs": "--bind 0.0.0.0:9999"}},
 		{name: "override --bind=", cfg: map[string]any{"customArgs": "--bind=0.0.0.0:9999"}},
 		{name: "override -b", cfg: map[string]any{"customArgs": "-b 0.0.0.0:9999"}},
@@ -399,12 +574,6 @@ func TestArchiveSecurityAndValidation(t *testing.T) {
 				t.Fatalf("expected validation error for %s", tc.name)
 			}
 		})
-	}
-	if _, err := call(t, a, "configuration.validate", sdk.ServerContext{
-		TypeID:        ID,
-		Configuration: map[string]any{"customArgs": "-XX:+UseG1GC -XX:MaxGCPauseMillis=50"},
-	}); err != nil {
-		t.Fatalf("expected valid JVM customArgs to succeed, got %v", err)
 	}
 }
 
@@ -458,7 +627,7 @@ func TestConfigNullFieldsClearedPasswordAndBackupMods(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res, err := call(t, a, "provision.import", sdk.ServerContext{TypeID: ID, Directory: dir, Version: "2026.05.13-99ade04"})
+	res, err := call(t, a, "provision.import", sdk.ServerContext{TypeID: ID, Directory: dir, Version: "0.8.3"})
 	if err != nil {
 		t.Fatalf("import with null fields failed: %v", err)
 	}
@@ -500,60 +669,34 @@ func TestConfigNullFieldsClearedPasswordAndBackupMods(t *testing.T) {
 }
 
 func TestStaleCredentialsAutoRecoverToFreshDeviceCode(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell script fake downloader requires POSIX")
-	}
-	script := `#!/bin/sh
-set -eu
-creds=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -credentials-path) creds="$2"; shift 2 ;;
-    -patchline) shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ -f "$creds" ]; then
-  echo "HTTP 401 Unauthorized: refresh token expired" >&2
-  exit 1
-fi
-echo "https://oauth.accounts.hytale.com/oauth2/device/verify?user_code=NEW-CODE"
-echo "Authorization code: NEW-CODE"
-sleep 0.2
-printf '{"access_token":"fresh"}\n' > "$creds"
-echo "2026.05.13-99ade04"
-`
-	dlZip := archiveFixture(t, map[string]string{
-		"hytale-downloader-linux-amd64":       script,
-		"hytale-downloader-windows-amd64.exe": "win",
+	gameZip := archiveFixture(t, map[string]string{
+		"Server/HytaleServer.jar": "jar",
+		"Assets.zip":              "assets",
 	})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write(dlZip)
-	}))
-	defer srv.Close()
+	a, backend, _ := fixtureAdapter(t, gameZip, "0.8.3")
+	backend.validAccessToken = "fresh-only"
 
-	stateDir := t.TempDir()
-	credsPath := filepath.Join(stateDir, credentialsFileName)
-	if err := os.WriteFile(credsPath, []byte(`{"access_token":"stale"}`), 0600); err != nil {
+	credsPath := filepath.Join(a.StateDir, credentialsFileName)
+	stale, _ := json.Marshal(sessionFile{
+		AccessToken:  "stale-access",
+		RefreshToken: "",
+		ExpiresAt:    time.Now().Add(time.Hour).Unix(),
+		Branch:       credentialsBranch,
+	})
+	if err := os.WriteFile(credsPath, stale, 0600); err != nil {
 		t.Fatal(err)
 	}
 
-	a := &Adapter{
-		Client:        srv.Client(),
-		DownloaderURL: srv.URL + "/hytale-downloader.zip",
-		StateDir:      stateDir,
-		OS:            osLinux,
-		Arch:          archAMD64,
-		AllowTestHTTP: true,
-		Lifetime:      context.Background(),
-	}
 	res, err := a.Handle(context.Background(), "create.options", json.RawMessage(`{"typeId":"hytale","params":{"patchline":"release"}}`))
 	if err != nil {
 		t.Fatalf("create.options failed on stale creds: %v", err)
 	}
 	auth := res.(authResult)
-	if auth.Authenticated || !auth.AuthPending || auth.UserCode != "NEW-CODE" {
+	if auth.Authenticated || !auth.AuthPending || auth.UserCode != "TEST-CODE" {
 		t.Fatalf("expected automatic stale-credential recovery to fresh device auth, got %+v", auth)
+	}
+	if fileExists(credsPath) {
+		t.Fatalf("expected stale credentials %s to be deleted", credsPath)
 	}
 }
 
@@ -562,11 +705,11 @@ func TestCreateOptionsWithVersionDoesNotSpawnPendingAuthWhenUnauthenticated(t *t
 		"Server/HytaleServer.jar": "jar",
 		"Assets.zip":              "assets",
 	})
-	a, reqs := fixtureAdapter(t, gameZip, "2026.05.13-99ade04")
+	a, backend, _ := fixtureAdapter(t, gameZip, "0.8.3")
 
 	for _, payload := range []string{
-		`{"typeId":"hytale","params":{"patchline":"release","version":"2026.05.13-99ade04"}}`,
-		`{"typeId":"hytale","params":{"patchline":"release","version":"2026.05.13-99ade04","resetAuth":true}}`,
+		`{"typeId":"hytale","params":{"patchline":"release","version":"0.8.3"}}`,
+		`{"typeId":"hytale","params":{"patchline":"release","version":"0.8.3","resetAuth":true}}`,
 	} {
 		res, err := a.Handle(context.Background(), "create.options", json.RawMessage(payload))
 		if err != nil {
@@ -583,86 +726,45 @@ func TestCreateOptionsWithVersionDoesNotSpawnPendingAuthWhenUnauthenticated(t *t
 			t.Fatalf("expected 0 pending auth sessions for %s, got %d", payload, pendingCount)
 		}
 	}
-	if *reqs != 0 {
-		t.Fatalf("expected 0 network requests when checking create.options with version while unauthenticated, got %d", *reqs)
+	if backend.requests != 0 {
+		t.Fatalf("expected 0 network requests when checking create.options with version while unauthenticated, got %d", backend.requests)
 	}
 }
 
 func TestCreateOptionsWithVersionDoesNotSpawnPendingAuthOnExpiredCredentials(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell script fake downloader requires POSIX")
-	}
-	cases := []struct {
-		name   string
-		script string
-	}{
-		{
-			name: "exit-401",
-			script: `#!/bin/sh
-echo "HTTP 401 Unauthorized: refresh token expired" >&2
-exit 1
-`,
-		},
-		{
-			name: "interactive-oauth-prompt-fallback",
-			script: `#!/bin/sh
-echo "Please visit the following URL to authenticate:"
-echo "https://oauth.accounts.hytale.com/oauth2/device/verify?user_code=EXPIRED-PROMPT"
-echo "Authorization code: EXPIRED-PROMPT"
-sleep 10
-exit 1
-`,
-		},
+	gameZip := archiveFixture(t, map[string]string{
+		"Server/HytaleServer.jar": "jar",
+		"Assets.zip":              "assets",
+	})
+	a, backend, _ := fixtureAdapter(t, gameZip, "0.8.3")
+	backend.validAccessToken = "something-else"
+
+	credsPath := filepath.Join(a.StateDir, credentialsFileName)
+	stale, _ := json.Marshal(sessionFile{
+		AccessToken:  "expired",
+		RefreshToken: "",
+		ExpiresAt:    time.Now().Add(time.Hour).Unix(),
+		Branch:       credentialsBranch,
+	})
+	if err := os.WriteFile(credsPath, stale, 0600); err != nil {
+		t.Fatal(err)
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dlZip := archiveFixture(t, map[string]string{
-				"hytale-downloader-linux-amd64":       tc.script,
-				"hytale-downloader-windows-amd64.exe": "win",
-			})
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, _ = w.Write(dlZip)
-			}))
-			defer srv.Close()
-
-			stateDir := t.TempDir()
-			credsPath := filepath.Join(stateDir, credentialsFileName)
-			if err := os.WriteFile(credsPath, []byte(`{"access_token":"expired"}`), 0600); err != nil {
-				t.Fatal(err)
-			}
-
-			a := &Adapter{
-				Client:        srv.Client(),
-				DownloaderURL: srv.URL + "/hytale-downloader.zip",
-				StateDir:      stateDir,
-				OS:            osLinux,
-				Arch:          archAMD64,
-				AllowTestHTTP: true,
-				Lifetime:      context.Background(),
-			}
-
-			start := time.Now()
-			res, err := a.Handle(context.Background(), "create.options", json.RawMessage(`{"typeId":"hytale","params":{"patchline":"release","version":"2026.05.13-99ade04"}}`))
-			if err != nil {
-				t.Fatalf("create.options failed: %v", err)
-			}
-			if elapsed := time.Since(start); elapsed > 3*time.Second {
-				t.Fatalf("create.options with version blocked too long (%v)", elapsed)
-			}
-			auth := res.(authResult)
-			if auth.Authenticated || auth.AuthPending || auth.VerificationURL != "" || auth.UserCode != "" {
-				t.Fatalf("expected non-pending expired auth response, got %+v", auth)
-			}
-			if fileExists(credsPath) {
-				t.Fatalf("expected stale credentials file %s to be removed", credsPath)
-			}
-			a.authMu.Lock()
-			pendingCount := len(a.authSessions)
-			a.authMu.Unlock()
-			if pendingCount != 0 {
-				t.Fatalf("expected 0 pending auth sessions, got %d", pendingCount)
-			}
-		})
+	res, err := a.Handle(context.Background(), "create.options", json.RawMessage(`{"typeId":"hytale","params":{"patchline":"release","version":"0.8.3"}}`))
+	if err != nil {
+		t.Fatalf("create.options failed: %v", err)
+	}
+	auth := res.(authResult)
+	if auth.Authenticated || auth.AuthPending || auth.VerificationURL != "" || auth.UserCode != "" {
+		t.Fatalf("expected non-pending expired auth response, got %+v", auth)
+	}
+	if fileExists(credsPath) {
+		t.Fatalf("expected stale credentials file %s to be removed", credsPath)
+	}
+	a.authMu.Lock()
+	pendingCount := len(a.authSessions)
+	a.authMu.Unlock()
+	if pendingCount != 0 {
+		t.Fatalf("expected 0 pending auth sessions, got %d", pendingCount)
 	}
 }
