@@ -167,11 +167,10 @@ el('copyUrl').addEventListener('click',()=>copyInputValue(el('authUrl'),ok=>setS
 
 var AccountHTML = sdk.RenderCreateHTML(sdk.CreatePageSpec{
 	Title:    "Hytale Account",
-	ExtraCSS: `[hidden]{display:none !important}.panel{display:grid;gap:14px;max-width:640px}.card{border:1px solid var(--border-color);border-radius:10px;padding:16px;display:grid;gap:10px}.auth-details{display:grid;gap:8px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row input{flex:1;min-width:220px}.code{font-family:monospace;font-size:1.15em;font-weight:700;letter-spacing:0.08em}`,
+	ExtraCSS: `[hidden]{display:none !important}.panel{display:grid;gap:10px}.card{display:grid;gap:10px}.auth-details{display:grid;gap:8px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row input{flex:1;min-width:180px}.code{font-family:monospace;font-size:1.1em;font-weight:700;letter-spacing:0.08em}`,
 	BodyHTML: `<div class="panel">
 <div class="card">
-<h2 style="margin:0">Hytale Downloader Account</h2>
-<p style="margin:0;opacity:0.8">Link your Hytale account via OAuth2 device authorization so NaviServer can check versions and download dedicated server files.</p>
+<p style="margin:0;font-size:0.9em;opacity:0.85">Link your Hytale account via OAuth2 device authorization so NaviServer can check versions and download dedicated server files.</p>
 <div id="state" role="status">Checking authentication status…</div>
 <div id="authDetails" class="auth-details" hidden>
 <div class="row"><input id="verifyUrl" type="text" readonly><button id="copyBtn" type="button">Copy URL</button></div>
