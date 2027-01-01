@@ -21,6 +21,7 @@ import (
 	"time"
 
 	sdk "github.com/andre-carbajal/naviserver-plugin-sdk"
+	"github.com/andre-carbajal/plugin-hytale/internal/addons"
 	"github.com/andre-carbajal/plugin-hytale/internal/iconassets"
 	"github.com/andre-carbajal/plugin-hytale/internal/jvm"
 )
@@ -40,15 +41,18 @@ const (
 	keyPatchline    = "patchline"
 	keyRAM          = "ram"
 	keyCustomArgs   = "customArgs"
-	keyServerName   = "ServerName"
-	keyMOTD         = "MOTD"
-	keyPassword     = "Password"
-	keyMaxPlayers   = "MaxPlayers"
-	keyMaxView      = "MaxViewRadius"
-	keyDefaultWorld = "DefaultWorld"
-	keyGameMode     = "GameMode"
-	keyCompression  = "LocalCompressionEnabled"
-	keyUseAOTCache  = "useAOTCache"
+	keyServerName            = "ServerName"
+	keyMOTD                  = "MOTD"
+	keyPassword              = "Password"
+	keyMaxPlayers            = "MaxPlayers"
+	keyMaxView               = "MaxViewRadius"
+	keyDefaultWorld          = "DefaultWorld"
+	keyGameMode              = "GameMode"
+	keyHardcoreMode          = "HardcoreMode"
+	keyRequireJoinPermission = "RequireJoinPermission"
+	keyDefaultModsEnabled    = "DefaultModsEnabled"
+	keyCompression           = "LocalCompressionEnabled"
+	keyUseAOTCache           = "useAOTCache"
 
 	osLinux   = "linux"
 	osDarwin  = "darwin"
@@ -77,16 +81,21 @@ type Adapter struct {
 	Client             *http.Client
 	OAuthBaseURL       string
 	AccountDataBaseURL string
+	CurseForgeBaseURL  string
 	StateDir           string
 	JavaBinary         string
 	OS, Arch           string
 	AllowTestHTTP      bool
 	Lifetime           context.Context
 
-	tokenMu      sync.Mutex
-	authMu       sync.Mutex
-	authStyle    int
-	authSessions map[string]*authSession
+	tokenMu        sync.Mutex
+	authMu         sync.Mutex
+	authStyle      int
+	authSessions   map[string]*authSession
+	addonMu        sync.Mutex
+	addonManagers  map[string]*addons.Manager
+	addonUsage     map[string]uint64
+	addonUsageSeq  uint64
 }
 
 func sharedHTTPClient() *http.Client {
@@ -131,6 +140,17 @@ func Manifest() sdk.Manifest {
 			ProtocolMajor:   sdk.ProtocolMajor,
 			EntryPoint:      sdk.EntryPoint(ID),
 			Icon:            "assets/" + iconassets.Hytale,
+			PluginConfiguration: &sdk.Schema{
+				Type: "object",
+				Properties: map[string]sdk.Schema{
+					"curseforgeKey": {
+						Type:        "string",
+						Title:       "CurseForge API key",
+						Description: "Used to search, view, and install Hytale mods from CurseForge.",
+						Secret:      true,
+					},
+				},
+			},
 			Operations: []sdk.OperationDescriptor{
 				{Method: "create.options", Scope: "create", Permission: "admin"},
 				{Method: "account.status", Scope: "global", Permission: "admin"},
@@ -165,7 +185,7 @@ func Manifest() sdk.Manifest {
 			Types: []sdk.ServerType{{
 				ID:           ID,
 				Name:         "Hytale",
-				Capabilities: sdk.Capabilities{Console: true, Files: true, Backups: true, Tunnels: true},
+				Capabilities: sdk.Capabilities{Console: true, Files: true, Backups: true, Addons: true, Tunnels: true},
 				PortAllocations: []sdk.PortAllocation{
 					{Name: "game", Protocol: "udp", ConfigKey: keyPort, Primary: true},
 				},
@@ -218,6 +238,26 @@ func Manifest() sdk.Manifest {
 							Enum:        []any{"Adventure", "Creative"},
 							Description: "Default game mode assigned to players.",
 						},
+						keyHardcoreMode: {
+							Type:        "string",
+							Title:       "Hardcore Mode",
+							Default:     "None",
+							Enum:        []any{"None", "PerPlayer", "Global"},
+							EnumLabels:  map[string]string{"None": "None", "PerPlayer": "Per-Player", "Global": "Global"},
+							Description: "Hardcore death/lives mode configured under Defaults.HardcoreMode.",
+						},
+						keyRequireJoinPermission: {
+							Type:        "boolean",
+							Title:       "Require Join Permission",
+							Default:     false,
+							Description: "Require players to hold an explicit join permission to connect.",
+						},
+						keyDefaultModsEnabled: {
+							Type:        "boolean",
+							Title:       "Default Mods Enabled",
+							Default:     true,
+							Description: "Automatically load default and installed mods on server startup.",
+						},
 						keyRAM: {
 							Type:        "integer",
 							Title:       "Memory (MiB)",
@@ -244,13 +284,6 @@ func Manifest() sdk.Manifest {
 							Minimum:     numPtr(2),
 							Maximum:     numPtr(32),
 							Description: "Maximum render distance in chunks.",
-						},
-						keyCompression: {
-							Type:        "boolean",
-							Title:       "Local Compression",
-							Section:     "performance",
-							Default:     false,
-							Description: "Enable local compression in config.json.",
 						},
 						keyUseAOTCache: {
 							Type:        "boolean",
@@ -305,6 +338,10 @@ func configuration(c sdk.ServerContext) (map[string]any, error) {
 		}
 	}
 	for k, v := range c.Configuration {
+		if k == keyCompression {
+			// Removed in Hytale config.json v4; ignore legacy persisted values cleanly.
+			continue
+		}
 		if _, ok := props[k]; !ok {
 			return nil, fmt.Errorf("unsupported Hytale setting %s", k)
 		}
@@ -438,6 +475,9 @@ func (a *Adapter) Handle(ctx context.Context, m string, p json.RawMessage) (any,
 	if c.TypeID != "" && c.TypeID != ID {
 		return nil, fmt.Errorf("unsupported Hytale server type %q", c.TypeID)
 	}
+	if strings.HasPrefix(m, "addons.") {
+		return a.handleAddons(ctx, m, c, p)
+	}
 	conf, err := configuration(c)
 	if err != nil {
 		return nil, err
@@ -543,6 +583,123 @@ func (a *Adapter) handleServerMethod(ctx context.Context, m string, c sdk.Server
 		return sdk.ProvisionResult{Version: version, Configuration: conf}, nil
 	default:
 		return nil, fmt.Errorf("unsupported method %q", m)
+	}
+}
+
+const maxCachedAddonManagers = 128
+
+func (a *Adapter) getAddonManager(c sdk.ServerContext, curseForgeKey string) *addons.Manager {
+	srv := &addons.ServerContext{ID: c.ServerID, Version: c.Version, Status: c.Status}
+	client := a.Client
+	if strings.TrimSpace(c.ServerID) == "" {
+		mgr := addons.NewManager(srv, c.Directory, curseForgeKey, client)
+		mgr.CurseForgeBaseURL = a.CurseForgeBaseURL
+		return mgr
+	}
+
+	a.addonMu.Lock()
+	defer a.addonMu.Unlock()
+	if a.addonManagers == nil {
+		a.addonManagers = make(map[string]*addons.Manager)
+		a.addonUsage = make(map[string]uint64)
+	}
+	a.addonUsageSeq++
+	if mgr, ok := a.addonManagers[c.ServerID]; ok {
+		mgr.UpdateAdapterContext(srv, c.Directory, curseForgeKey)
+		if a.CurseForgeBaseURL != "" {
+			mgr.CurseForgeBaseURL = a.CurseForgeBaseURL
+		}
+		a.addonUsage[c.ServerID] = a.addonUsageSeq
+		return mgr
+	}
+	if len(a.addonManagers) >= maxCachedAddonManagers {
+		var oldestKey string
+		var oldestSeq uint64
+		for id := range a.addonManagers {
+			seq := a.addonUsage[id]
+			if oldestKey == "" || seq < oldestSeq {
+				oldestKey = id
+				oldestSeq = seq
+			}
+		}
+		if oldestKey != "" {
+			delete(a.addonManagers, oldestKey)
+			delete(a.addonUsage, oldestKey)
+		}
+	}
+	mgr := addons.NewManager(srv, c.Directory, curseForgeKey, client)
+	mgr.CurseForgeBaseURL = a.CurseForgeBaseURL
+	a.addonManagers[c.ServerID] = mgr
+	a.addonUsage[c.ServerID] = a.addonUsageSeq
+	return mgr
+}
+
+func (a *Adapter) handleAddons(ctx context.Context, method string, c sdk.ServerContext, raw json.RawMessage) (any, error) {
+	var p struct {
+		Query               string          `json:"query"`
+		Source              string          `json:"source"`
+		Offset              int             `json:"offset"`
+		Limit               int             `json:"limit"`
+		GameVersion         string          `json:"gameVersion"`
+		Categories          []string        `json:"categories"`
+		ReleaseTypes        []string        `json:"releaseTypes"`
+		AddonID             string          `json:"addonId"`
+		Disabled            bool            `json:"disabled"`
+		IncludeDependencies bool            `json:"includeDependencies"`
+		Request             json.RawMessage `json:"request"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, err
+	}
+	curseForgeKey, _ := c.PluginConfiguration["curseforgeKey"].(string)
+	mgr := a.getAddonManager(c, curseForgeKey)
+	switch method {
+	case "addons.list":
+		return mgr.ListAddons(ctx, c.ServerID)
+	case "addons.sync":
+		return mgr.SyncAddons(ctx, c.ServerID)
+	case "addons.categories":
+		return mgr.ListAddonCategories(ctx, c.ServerID, p.Source)
+	case "addons.search":
+		return mgr.SearchAddonsWithOptions(ctx, c.ServerID, addons.SearchRequest{
+			Query:        p.Query,
+			Source:       p.Source,
+			Offset:       p.Offset,
+			Limit:        p.Limit,
+			GameVersion:  p.GameVersion,
+			Categories:   p.Categories,
+			ReleaseTypes: p.ReleaseTypes,
+		})
+	case "addons.versions":
+		var r addons.VersionsRequest
+		if err := json.Unmarshal(p.Request, &r); err != nil {
+			return nil, err
+		}
+		return mgr.ListAddonVersions(ctx, c.ServerID, r)
+	case "addons.preview":
+		var r addons.InstallPreviewRequest
+		if err := json.Unmarshal(p.Request, &r); err != nil {
+			return nil, err
+		}
+		return mgr.PreviewInstallAddon(ctx, c.ServerID, r)
+	case "addons.install":
+		var r addons.InstallRequest
+		if err := json.Unmarshal(p.Request, &r); err != nil {
+			return nil, err
+		}
+		return nil, mgr.InstallAddon(ctx, c.ServerID, r)
+	case "addons.delete":
+		return nil, mgr.DeleteAddon(c.ServerID, p.AddonID)
+	case "addons.disable":
+		return nil, mgr.SetAddonDisabled(c.ServerID, p.AddonID, p.Disabled)
+	case "addons.update":
+		return nil, mgr.UpdateAddon(ctx, c.ServerID, p.AddonID, p.IncludeDependencies)
+	case "addons.update-all":
+		return mgr.UpdateAllAddons(ctx, c.ServerID, p.IncludeDependencies)
+	case "addons.update-server-version":
+		return mgr.UpdateAddonsForServerVersion(ctx, c.ServerID, p.IncludeDependencies)
+	default:
+		return nil, fmt.Errorf("unsupported addon operation %q", method)
 	}
 }
 
@@ -885,7 +1042,9 @@ func applyHytaleConfig(dir string, conf map[string]any, requireExisting bool) er
 	}
 	doc[keyMaxPlayers] = sdk.ConfigInt(conf, keyMaxPlayers, 100)
 	doc[keyMaxView] = sdk.ConfigInt(conf, keyMaxView, 12)
-	doc[keyCompression] = sdk.ConfigBool(conf, keyCompression, false)
+	doc[keyRequireJoinPermission] = sdk.ConfigBool(conf, keyRequireJoinPermission, false)
+	doc[keyDefaultModsEnabled] = sdk.ConfigBool(conf, keyDefaultModsEnabled, true)
+	delete(doc, keyCompression)
 
 	defaults, _ := doc["Defaults"].(map[string]any)
 	if defaults == nil {
@@ -893,6 +1052,7 @@ func applyHytaleConfig(dir string, conf map[string]any, requireExisting bool) er
 	}
 	defaults["World"] = sdk.ConfigString(conf, keyDefaultWorld, "default")
 	defaults["GameMode"] = sdk.ConfigString(conf, keyGameMode, "Adventure")
+	defaults["HardcoreMode"] = sdk.ConfigString(conf, keyHardcoreMode, "None")
 	doc["Defaults"] = defaults
 
 	encoded, err := json.MarshalIndent(doc, "", "  ")
@@ -914,7 +1074,7 @@ func readHytaleConfig(dir string, baseConfig map[string]any) (map[string]any, er
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			return nil, fmt.Errorf("invalid %s: %w", configJSONFile, err)
 		}
-		for _, k := range []string{keyServerName, keyMOTD, keyPassword, keyMaxPlayers, keyMaxView, keyCompression} {
+		for _, k := range []string{keyServerName, keyMOTD, keyPassword, keyMaxPlayers, keyMaxView, keyRequireJoinPermission, keyDefaultModsEnabled} {
 			if v, ok := doc[k]; ok && v != nil {
 				values[k] = v
 			}
@@ -925,6 +1085,9 @@ func readHytaleConfig(dir string, baseConfig map[string]any) (map[string]any, er
 			}
 			if gm, ok := defaults["GameMode"].(string); ok && gm != "" {
 				values[keyGameMode] = gm
+			}
+			if hc, ok := defaults["HardcoreMode"].(string); ok && hc != "" {
+				values[keyHardcoreMode] = hc
 			}
 		}
 	} else if err != nil && !os.IsNotExist(err) {

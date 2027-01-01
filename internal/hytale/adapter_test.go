@@ -499,7 +499,7 @@ func TestImportRestoreAndTunnelDescribe(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, assetsZipName), []byte("assets"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, configJSONFile), []byte(`{"ServerName":"Imported Hytale","MaxPlayers":42,"Defaults":{"World":"oasis","GameMode":"Creative"}}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, configJSONFile), []byte(`{"Version":4,"ServerName":"Imported Hytale","MaxPlayers":42,"RequireJoinPermission":true,"DefaultModsEnabled":false,"LocalCompressionEnabled":true,"Defaults":{"World":"oasis","GameMode":"Creative","HardcoreMode":"PerPlayer"},"Modules":{"PathPlugin":{}}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -508,8 +508,40 @@ func TestImportRestoreAndTunnelDescribe(t *testing.T) {
 		t.Fatalf("import failed: %v", err)
 	}
 	imported := res.(sdk.ProvisionResult).Configuration
-	if imported["ServerName"] != "Imported Hytale" || imported["MaxPlayers"] != 42 || imported["DefaultWorld"] != "oasis" || imported["GameMode"] != "Creative" {
+	if imported["ServerName"] != "Imported Hytale" || imported["MaxPlayers"] != 42 || imported["DefaultWorld"] != "oasis" || imported["GameMode"] != "Creative" || imported["HardcoreMode"] != "PerPlayer" || imported["RequireJoinPermission"] != true || imported["DefaultModsEnabled"] != false {
 		t.Fatalf("unexpected imported config: %#v", imported)
+	}
+	if _, hasCompression := imported["LocalCompressionEnabled"]; hasCompression {
+		t.Fatalf("deprecated LocalCompressionEnabled should not be retained in schema config: %#v", imported)
+	}
+
+	// Legacy LocalCompressionEnabled in stored configuration is ignored cleanly and removed from config.json.
+	if _, err := call(t, a, "configuration.apply", sdk.ServerContext{
+		TypeID:        ID,
+		Directory:     dir,
+		Configuration: map[string]any{"ServerName": "Updated Hytale", "LocalCompressionEnabled": true, "HardcoreMode": "Global", "RequireJoinPermission": true, "DefaultModsEnabled": false},
+	}); err != nil {
+		t.Fatalf("configuration.apply failed: %v", err)
+	}
+	appliedBytes, err := os.ReadFile(filepath.Join(dir, configJSONFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var appliedDoc map[string]any
+	if err := json.Unmarshal(appliedBytes, &appliedDoc); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasCompression := appliedDoc["LocalCompressionEnabled"]; hasCompression {
+		t.Fatalf("expected LocalCompressionEnabled to be removed from config.json: %#v", appliedDoc)
+	}
+	if appliedDoc["RequireJoinPermission"] != true || appliedDoc["DefaultModsEnabled"] != false {
+		t.Fatalf("unexpected top-level flags in config.json: %#v", appliedDoc)
+	}
+	if appliedDoc["Defaults"].(map[string]any)["HardcoreMode"] != "Global" {
+		t.Fatalf("expected HardcoreMode=Global in Defaults: %#v", appliedDoc["Defaults"])
+	}
+	if _, hasModules := appliedDoc["Modules"]; !hasModules {
+		t.Fatalf("expected existing Modules section to be preserved: %#v", appliedDoc)
 	}
 
 	restoreCtx := sdk.RestoreContext{
@@ -567,6 +599,7 @@ func TestArchiveSecurityAndValidation(t *testing.T) {
 		{name: "override -b=", cfg: map[string]any{"customArgs": "-b=0.0.0.0:9999"}},
 		{name: "override -b concatenated", cfg: map[string]any{"customArgs": "-b0.0.0.0:9999"}},
 		{name: "bad patchline", cfg: map[string]any{"patchline": "nightly"}},
+		{name: "bad hardcoreMode", cfg: map[string]any{"HardcoreMode": "Extreme"}},
 		{name: "low ram", cfg: map[string]any{"ram": 128}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -601,6 +634,12 @@ func TestJSONRPCHandshakeAndReconcile(t *testing.T) {
 	}
 	if manifest.ID != ID || len(manifest.Types) != 1 || len(manifest.UI) != 2 {
 		t.Fatalf("unexpected manifest: %+v", manifest)
+	}
+	if !manifest.Types[0].Capabilities.Addons {
+		t.Fatalf("expected Hytale manifest to advertise Addons capability")
+	}
+	if manifest.PluginConfiguration == nil || !manifest.PluginConfiguration.Properties["curseforgeKey"].Secret {
+		t.Fatalf("expected secret curseforgeKey in PluginConfiguration: %#v", manifest.PluginConfiguration)
 	}
 	if err := client.Call(ctx, "reconcile", []sdk.ServerContext{}, nil); err != nil {
 		t.Fatalf("reconcile failed: %v", err)
@@ -933,5 +972,112 @@ func TestPatchlinesListAndInstallOlderVersion(t *testing.T) {
 	jarBytes, _ := os.ReadFile(filepath.Join(dir, "Server", serverJarName))
 	if string(jarBytes) != "jar-0.6.9" {
 		t.Fatalf("expected 0.6.9 jar, got %q", jarBytes)
+	}
+}
+
+func TestAdapterAddonsRPCDispatch(t *testing.T) {
+	var cf *httptest.Server
+	cf = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "cf-secret" {
+			http.Error(w, "unauthorized", http.StatusForbidden)
+			return
+		}
+		switch {
+		case r.URL.Path == "/categories" && r.URL.Query().Get("classesOnly") == "true":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": 910, "name": "Mods", "slug": "mods", "isClass": true}}})
+		case r.URL.Path == "/games/70216/versions":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"type": 1, "versions": []string{"Early Access"}}}})
+		case r.URL.Path == "/mods/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"id":   55,
+					"name": "Example Mod",
+					"slug": "example-mod",
+					"latestFiles": []map[string]any{{
+						"id":          777,
+						"modId":       55,
+						"displayName": "1.0",
+						"fileName":    "example-mod.jar",
+						"releaseType": 1,
+						"fileDate":    "2026-12-10T00:00:00Z",
+						"downloadUrl": cf.URL + "/dl/example-mod.jar",
+					}},
+				}},
+				"pagination": map[string]any{"index": 0, "resultCount": 1, "totalCount": 1},
+			})
+		case r.URL.Path == "/mods/55/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]any{{
+					"id":          777,
+					"modId":       55,
+					"displayName": "1.0",
+					"fileName":    "example-mod.jar",
+					"releaseType": 1,
+					"fileDate":    "2026-12-10T00:00:00Z",
+					"downloadUrl": cf.URL + "/dl/example-mod.jar",
+				}},
+				"pagination": map[string]any{"index": 0, "resultCount": 1, "totalCount": 1},
+			})
+		case r.URL.Path == "/dl/example-mod.jar":
+			_, _ = w.Write([]byte("mod-bytes"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cf.Close()
+
+	a := &Adapter{
+		Client:            cf.Client(),
+		CurseForgeBaseURL: cf.URL,
+		OS:                osLinux,
+		Arch:              archAMD64,
+		AllowTestHTTP:     true,
+	}
+	dir := t.TempDir()
+
+	// Missing API key in PluginConfiguration must reject search
+	noKeyPayload, _ := json.Marshal(map[string]any{
+		"serverId":  "srv-hytale",
+		"typeId":    ID,
+		"directory": dir,
+		"status":    "STOPPED",
+		"source":    "curseforge",
+	})
+	if _, err := a.Handle(context.Background(), "addons.search", noKeyPayload); err == nil || !strings.Contains(strings.ToLower(err.Error()), "curseforge api key is not configured") {
+		t.Fatalf("expected missing key error, got %v", err)
+	}
+
+	searchPayload, _ := json.Marshal(map[string]any{
+		"serverId":            "srv-hytale",
+		"typeId":              ID,
+		"directory":           dir,
+		"status":              "STOPPED",
+		"version":             "2026.12.10-b1",
+		"pluginConfiguration": map[string]any{"curseforgeKey": "cf-secret"},
+		"source":              "curseforge",
+		"query":               "example",
+	})
+	searchRes, err := a.Handle(context.Background(), "addons.search", searchPayload)
+	if err != nil {
+		t.Fatalf("addons.search failed: %v", err)
+	}
+	encodedSearch, _ := json.Marshal(searchRes)
+	if !strings.Contains(string(encodedSearch), `"projectId":"55"`) {
+		t.Fatalf("unexpected search output: %s", encodedSearch)
+	}
+
+	installPayload, _ := json.Marshal(map[string]any{
+		"serverId":            "srv-hytale",
+		"typeId":              ID,
+		"directory":           dir,
+		"status":              "STOPPED",
+		"pluginConfiguration": map[string]any{"curseforgeKey": "cf-secret"},
+		"request":             map[string]any{"source": "curseforge", "projectId": "55", "fileId": 777},
+	})
+	if _, err := a.Handle(context.Background(), "addons.install", installPayload); err != nil {
+		t.Fatalf("addons.install failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "mods", "example-mod.jar")); err != nil {
+		t.Fatalf("expected installed mod: %v", err)
 	}
 }
