@@ -768,3 +768,170 @@ func TestCreateOptionsWithVersionDoesNotSpawnPendingAuthOnExpiredCredentials(t *
 		t.Fatalf("expected 0 pending auth sessions, got %d", pendingCount)
 	}
 }
+
+func TestPatchlinesListAndInstallOlderVersion(t *testing.T) {
+	v8Zip := archiveFixture(t, map[string]string{
+		"Server/HytaleServer.jar": "jar-0.8.3",
+		"Assets.zip":              "assets-0.8.3",
+	})
+	v7Zip := archiveFixture(t, map[string]string{
+		"Server/HytaleServer.jar": "jar-0.7.7",
+		"Assets.zip":              "assets-0.7.7",
+	})
+	v6Zip := archiveFixture(t, map[string]string{
+		"Server/HytaleServer.jar": "jar-0.6.9",
+		"Assets.zip":              "assets-0.6.9",
+	})
+	vPreZip := archiveFixture(t, map[string]string{
+		"Server/HytaleServer.jar": "jar-0.9.0-pre.2",
+		"Assets.zip":              "assets-pre",
+	})
+
+	zipsByPatchline := map[string]struct {
+		ver  string
+		data []byte
+	}{
+		"release":     {ver: "0.8.3", data: v8Zip},
+		"v0.7":        {ver: "0.7.7", data: v7Zip},
+		"v0.6":        {ver: "0.6.9", data: v6Zip},
+		"pre-release": {ver: "0.9.0-pre.2", data: vPreZip},
+	}
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/my-account/get-patchlines":
+			if r.Header.Get("Authorization") != "Bearer tok-ok" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"patchlines": []map[string]any{
+					{"name": "release"},
+					{"name": "pre-release"},
+					{"name": "v0.6"},
+					{"name": "v0.7"},
+					{"name": "v0.3", "expiresAt": time.Now().Add(-time.Hour).UnixMilli()},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/game-assets/version/") && strings.HasSuffix(r.URL.Path, ".json"):
+			if r.Header.Get("Authorization") != "Bearer tok-ok" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			pl := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/game-assets/version/"), ".json")
+			if _, ok := zipsByPatchline[pl]; !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"url": srv.URL + "/signed/manifest/" + pl,
+			})
+		case strings.HasPrefix(r.URL.Path, "/signed/manifest/"):
+			if r.Header.Get("Authorization") != "" {
+				http.Error(w, "R2 rejects Authorization", http.StatusBadRequest)
+				return
+			}
+			pl := strings.TrimPrefix(r.URL.Path, "/signed/manifest/")
+			entry, ok := zipsByPatchline[pl]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			sum := sha256.Sum256(entry.data)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"version":      entry.ver,
+				"download_url": "builds/" + pl + ".zip",
+				"sha256":       hex.EncodeToString(sum[:]),
+			})
+		case strings.HasPrefix(r.URL.Path, "/game-assets/builds/"):
+			if r.Header.Get("Authorization") != "Bearer tok-ok" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			pl := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/game-assets/builds/"), ".zip")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"url": srv.URL + "/signed/archive/" + pl,
+			})
+		case strings.HasPrefix(r.URL.Path, "/signed/archive/"):
+			if r.Header.Get("Authorization") != "" {
+				http.Error(w, "R2 rejects Authorization", http.StatusBadRequest)
+				return
+			}
+			pl := strings.TrimPrefix(r.URL.Path, "/signed/archive/")
+			entry, ok := zipsByPatchline[pl]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(entry.data)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	stateDir := t.TempDir()
+	creds, _ := json.Marshal(sessionFile{
+		AccessToken:  "tok-ok",
+		RefreshToken: "ref-ok",
+		ExpiresAt:    time.Now().Add(time.Hour).Unix(),
+		Branch:       credentialsBranch,
+	})
+	if err := os.WriteFile(filepath.Join(stateDir, credentialsFileName), creds, 0600); err != nil {
+		t.Fatal(err)
+	}
+	javaBin := filepath.Join(t.TempDir(), "java")
+	if err := os.WriteFile(javaBin, []byte("#!/bin/sh\necho 'openjdk version \"25.0.1\"' >&2\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &Adapter{
+		Client:             srv.Client(),
+		OAuthBaseURL:       srv.URL,
+		AccountDataBaseURL: srv.URL,
+		StateDir:           stateDir,
+		JavaBinary:         javaBin,
+		OS:                 osLinux,
+		Arch:               archAMD64,
+		AllowTestHTTP:      true,
+		Lifetime:           context.Background(),
+	}
+
+	relRes, err := a.Handle(context.Background(), "create.options", json.RawMessage(`{"typeId":"hytale","params":{"patchline":"release"}}`))
+	if err != nil {
+		t.Fatalf("create.options release failed: %v", err)
+	}
+	relAuth := relRes.(authResult)
+	wantVersions := []string{"0.8.3", "0.7.7", "0.6.9"}
+	if !relAuth.Authenticated || !slices.Equal(relAuth.Versions, wantVersions) {
+		t.Fatalf("expected versions %v, got %+v", wantVersions, relAuth)
+	}
+
+	preRes, err := a.Handle(context.Background(), "create.options", json.RawMessage(`{"typeId":"hytale","params":{"patchline":"pre-release"}}`))
+	if err != nil {
+		t.Fatalf("create.options pre-release failed: %v", err)
+	}
+	preAuth := preRes.(authResult)
+	if !preAuth.Authenticated || !slices.Equal(preAuth.Versions, []string{"0.9.0-pre.2"}) {
+		t.Fatalf("expected pre-release version [0.9.0-pre.2], got %+v", preAuth)
+	}
+
+	// Install older version 0.6.9 and confirm v0.6 payload was extracted
+	dir := filepath.Join(t.TempDir(), "hytale-069")
+	provRes, err := call(t, a, "provision.install", approved(sdk.ServerContext{
+		TypeID:    ID,
+		Directory: dir,
+		Version:   "0.6.9",
+	}))
+	if err != nil {
+		t.Fatalf("provision.install 0.6.9 failed: %v", err)
+	}
+	if provRes.(sdk.ProvisionResult).Version != "0.6.9" {
+		t.Fatalf("expected installed version 0.6.9, got %#v", provRes)
+	}
+	jarBytes, _ := os.ReadFile(filepath.Join(dir, "Server", serverJarName))
+	if string(jarBytes) != "jar-0.6.9" {
+		t.Fatalf("expected 0.6.9 jar, got %q", jarBytes)
+	}
+}

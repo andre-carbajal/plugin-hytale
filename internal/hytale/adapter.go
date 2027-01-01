@@ -665,9 +665,12 @@ func (a *Adapter) install(ctx context.Context, c sdk.ServerContext, update bool,
 		}
 		return "", errors.New("Hytale account authentication required before installation")
 	}
-	availableVersion := authRes.Versions[0]
-	if reqVer := strings.TrimSpace(c.Version); reqVer != "" && reqVer != "latest" && reqVer != availableVersion {
-		return "", fmt.Errorf("requested Hytale version %q is unavailable (latest on %s: %s)", c.Version, patchline, availableVersion)
+	targetVersion := authRes.Versions[0]
+	if reqVer := strings.TrimSpace(c.Version); reqVer != "" && reqVer != "latest" {
+		if !slices.Contains(authRes.Versions, reqVer) {
+			return "", fmt.Errorf("requested Hytale version %q is unavailable (available on %s: %s)", c.Version, patchline, strings.Join(authRes.Versions, ", "))
+		}
+		targetVersion = reqVer
 	}
 
 	progress(20, "Downloading Hytale server package")
@@ -683,7 +686,7 @@ func (a *Adapter) install(ctx context.Context, c sdk.ServerContext, update bool,
 	_ = tmpZip.Close()
 	defer os.Remove(tmpZipPath)
 
-	if err := a.downloadGameArchive(ctx, patchline, tmpZipPath, func(ratio float64) {
+	if err := a.downloadGameArchive(ctx, patchline, targetVersion, tmpZipPath, func(ratio float64) {
 		progress(20+35*ratio, "Downloading Hytale server package")
 	}); err != nil {
 		return "", err
@@ -705,7 +708,7 @@ func (a *Adapter) install(ctx context.Context, c sdk.ServerContext, update bool,
 	if err := a.publishInstall(ctx, c, parent, stage, update, conf, progress); err != nil {
 		return "", err
 	}
-	return availableVersion, nil
+	return targetVersion, nil
 }
 
 func extractHytaleArchive(ctx context.Context, archivePath, stage string, progress func(float64, string)) error {

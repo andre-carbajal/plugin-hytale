@@ -14,6 +14,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +43,10 @@ const (
 	maxGameArchiveBytes       = int64(16 << 30)
 )
 
-var hytaleVersionPattern = regexp.MustCompile(`^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(?:-[0-9A-Za-z._-]+)?$|^[0-9A-Za-z][0-9A-Za-z._-]{1,63}$`)
+var (
+	hytaleVersionPattern = regexp.MustCompile(`^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(?:-[0-9A-Za-z._-]+)?$|^[0-9A-Za-z][0-9A-Za-z._-]{1,63}$`)
+	patchlineNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`)
+)
 
 type authResult struct {
 	Authenticated   bool     `json:"authenticated"`
@@ -57,7 +63,7 @@ type authSession struct {
 	patchline       string
 	verificationURL string
 	userCode        string
-	version         string
+	versions        []string
 	err             error
 	done            bool
 	cancel          context.CancelFunc
@@ -114,6 +120,17 @@ type assetManifest struct {
 	Version     string `json:"version"`
 	DownloadURL string `json:"download_url"`
 	SHA256      string `json:"sha256"`
+}
+
+type patchlineInfo struct {
+	Name          string `json:"name"`
+	ExpiresAt     int64  `json:"expiresAt"`
+	NextPatchline string `json:"nextPatchline"`
+}
+
+type resolvedRelease struct {
+	Patchline string
+	Manifest  assetManifest
 }
 
 type oauthRetrieveError struct {
@@ -595,7 +612,7 @@ func (a *Adapter) fetchPatchlineManifest(ctx context.Context, credsPath, patchli
 	if patchline == "" {
 		patchline = defaultPatchline
 	}
-	if patchline != "release" && patchline != "pre-release" {
+	if !patchlineNamePattern.MatchString(patchline) {
 		return assetManifest{}, fmt.Errorf("invalid Hytale patchline %q", patchline)
 	}
 	signedURL, err := a.getSignedURL(ctx, credsPath, "version/"+patchline+".json")
@@ -633,6 +650,145 @@ func (a *Adapter) fetchPatchlineManifest(ctx context.Context, credsPath, patchli
 		return assetManifest{}, errors.New("Hytale manifest missing download_url")
 	}
 	return manifest, nil
+}
+
+func (a *Adapter) fetchAccountPatchlines(ctx context.Context, credsPath string) ([]patchlineInfo, error) {
+	var resp struct {
+		Patchlines []patchlineInfo `json:"patchlines"`
+	}
+	endpoint := a.accountDataBase() + "/my-account/get-patchlines"
+	if err := a.getAuthorizedJSON(ctx, credsPath, endpoint, accountDataHost, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Patchlines, nil
+}
+
+func compareHytaleVersionsDesc(a, b string) int {
+	aParts := parseNumericVersionSegments(a)
+	bParts := parseNumericVersionSegments(b)
+	if aParts != nil && bParts != nil {
+		for i := 0; i < max(len(aParts), len(bParts)); i++ {
+			av, bv := 0, 0
+			if i < len(aParts) {
+				av = aParts[i]
+			}
+			if i < len(bParts) {
+				bv = bParts[i]
+			}
+			if av != bv {
+				if av > bv {
+					return -1
+				}
+				return 1
+			}
+		}
+		return strings.Compare(b, a)
+	}
+	return strings.Compare(b, a)
+}
+
+func parseNumericVersionSegments(raw string) []int {
+	base, _, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(raw), "v"), "-")
+	if base == "" {
+		return nil
+	}
+	parts := strings.Split(base, ".")
+	out := make([]int, 0, len(parts))
+	for _, part := range parts {
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 {
+			return nil
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func (a *Adapter) fetchAvailableReleases(ctx context.Context, credsPath, channel string) ([]resolvedRelease, error) {
+	if channel == "" {
+		channel = defaultPatchline
+	}
+	if channel != "release" && channel != "pre-release" {
+		return nil, fmt.Errorf("invalid Hytale patchline %q", channel)
+	}
+	if channel == "pre-release" {
+		manifest, err := a.fetchPatchlineManifest(ctx, credsPath, "pre-release")
+		if err != nil {
+			return nil, err
+		}
+		return []resolvedRelease{{Patchline: "pre-release", Manifest: manifest}}, nil
+	}
+
+	candidateNames := []string{"release"}
+	patchlines, plErr := a.fetchAccountPatchlines(ctx, credsPath)
+	if plErr != nil {
+		if isAuthCredentialError(plErr) {
+			return nil, plErr
+		}
+	} else {
+		nowMs := time.Now().UnixMilli()
+		for _, pl := range patchlines {
+			name := strings.TrimSpace(pl.Name)
+			if name == "" || name == "release" || name == "pre-release" || !patchlineNamePattern.MatchString(name) {
+				continue
+			}
+			if pl.ExpiresAt > 0 && nowMs >= pl.ExpiresAt {
+				continue
+			}
+			if !slices.Contains(candidateNames, name) {
+				candidateNames = append(candidateNames, name)
+			}
+		}
+	}
+
+	results := make([]resolvedRelease, len(candidateNames))
+	errs := make([]error, len(candidateNames))
+	var wg sync.WaitGroup
+	for i, plName := range candidateNames {
+		wg.Add(1)
+		go func(idx int, name string) {
+			defer wg.Done()
+			m, err := a.fetchPatchlineManifest(ctx, credsPath, name)
+			results[idx] = resolvedRelease{Patchline: name, Manifest: m}
+			errs[idx] = err
+		}(i, plName)
+	}
+	wg.Wait()
+
+	if errs[0] != nil {
+		return nil, errs[0]
+	}
+
+	out := make([]resolvedRelease, 0, len(candidateNames))
+	seenVersions := map[string]bool{}
+	for i := range candidateNames {
+		if errs[i] != nil {
+			continue
+		}
+		ver := results[i].Manifest.Version
+		if seenVersions[ver] {
+			continue
+		}
+		seenVersions[ver] = true
+		out = append(out, results[i])
+	}
+	if len(out) > 1 {
+		primary := out[0]
+		rest := out[1:]
+		sort.SliceStable(rest, func(i, j int) bool {
+			return compareHytaleVersionsDesc(rest[i].Manifest.Version, rest[j].Manifest.Version) < 0
+		})
+		out = append([]resolvedRelease{primary}, rest...)
+	}
+	return out, nil
+}
+
+func releaseVersionsList(releases []resolvedRelease) []string {
+	versions := make([]string, 0, len(releases))
+	for _, r := range releases {
+		versions = append(versions, r.Manifest.Version)
+	}
+	return versions
 }
 
 func isAuthCredentialError(err error) bool {
@@ -693,7 +849,7 @@ func (a *Adapter) checkOrStartAuthAttempt(ctx context.Context, patchline string,
 	if session != nil {
 		session.mu.Lock()
 		isDone := session.done
-		ver := session.version
+		vers := slices.Clone(session.versions)
 		sessErr := session.err
 		vURL := session.verificationURL
 		code := session.userCode
@@ -710,12 +866,12 @@ func (a *Adapter) checkOrStartAuthAttempt(ctx context.Context, patchline string,
 			}, nil
 		}
 		delete(a.authSessions, patchline)
-		if sessErr == nil && ver != "" {
+		if sessErr == nil && len(vers) > 0 {
 			a.authMu.Unlock()
 			return authResult{
 				Authenticated: true,
-				LatestVersion: ver,
-				Versions:      []string{ver},
+				LatestVersion: vers[0],
+				Versions:      vers,
 			}, nil
 		}
 		if sessErr != nil && !resetAuth {
@@ -741,12 +897,13 @@ func (a *Adapter) checkOrStartAuthAttempt(ctx context.Context, patchline string,
 	a.authMu.Unlock()
 
 	if credsExist {
-		manifest, err := a.fetchPatchlineManifest(ctx, credsPath, patchline)
-		if err == nil {
+		releases, err := a.fetchAvailableReleases(ctx, credsPath, patchline)
+		if err == nil && len(releases) > 0 {
+			versions := releaseVersionsList(releases)
 			return authResult{
 				Authenticated: true,
-				LatestVersion: manifest.Version,
-				Versions:      []string{manifest.Version},
+				LatestVersion: versions[0],
+				Versions:      versions,
 			}, nil
 		}
 		if isAuthCredentialError(err) {
@@ -852,13 +1009,15 @@ func (a *Adapter) launchAuthSession(credsPath, patchline string, da deviceAuthRe
 			sess.mu.Unlock()
 			return
 		}
-		manifest, err := a.fetchPatchlineManifest(sessCtx, credsPath, patchline)
+		releases, err := a.fetchAvailableReleases(sessCtx, credsPath, patchline)
 		sess.mu.Lock()
 		sess.done = true
 		if err != nil {
 			sess.err = err
+		} else if len(releases) == 0 {
+			sess.err = errors.New("no Hytale versions returned for patchline")
 		} else {
-			sess.version = manifest.Version
+			sess.versions = releaseVersionsList(releases)
 		}
 		sess.mu.Unlock()
 	}()
@@ -914,7 +1073,7 @@ func (a *Adapter) pollDeviceToken(ctx context.Context, da deviceAuthResponse) (o
 	}
 }
 
-func (a *Adapter) downloadGameArchive(ctx context.Context, patchline, destZipPath string, onProgress func(float64)) error {
+func (a *Adapter) downloadGameArchive(ctx context.Context, patchline, requestedVersion, destZipPath string, onProgress func(float64)) error {
 	if patchline == "" {
 		patchline = defaultPatchline
 	}
@@ -930,9 +1089,27 @@ func (a *Adapter) downloadGameArchive(ctx context.Context, patchline, destZipPat
 		return errors.New("Hytale account authentication required before downloading server files")
 	}
 
-	manifest, err := a.fetchPatchlineManifest(ctx, credsPath, patchline)
+	releases, err := a.fetchAvailableReleases(ctx, credsPath, patchline)
 	if err != nil {
 		return err
+	}
+	if len(releases) == 0 {
+		return errors.New("no Hytale server versions available")
+	}
+	manifest := releases[0].Manifest
+	reqVer := strings.TrimSpace(requestedVersion)
+	if reqVer != "" && reqVer != "latest" {
+		matched := false
+		for _, r := range releases {
+			if r.Manifest.Version == reqVer {
+				manifest = r.Manifest
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("requested Hytale version %q is unavailable", requestedVersion)
+		}
 	}
 	signedURL, err := a.getSignedURL(ctx, credsPath, manifest.DownloadURL)
 	if err != nil {
